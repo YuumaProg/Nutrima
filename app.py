@@ -2,11 +2,27 @@
 Nutrima : lutter contre la sédentarité et mieux manger, à tout âge (ODD 3 : bonne santé et bien-être).
 Lancement : streamlit run app.py
 """
+import os
+import time
+
 import streamlit as st
 
 from nutrima import ui
 
 st.set_page_config(page_title="Nutrima", page_icon="🥗", layout="wide")
+
+# Les serveurs en ligne sont à l'heure UTC : on force l'heure de Paris pour que « aujourd'hui » soit juste
+if hasattr(time, "tzset"):
+    os.environ["TZ"] = "CET-1CEST,M3.5.0,M10.5.0/3"
+    time.tzset()
+
+# En ligne, l'adresse de la base est dans les « Secrets » de Streamlit Cloud
+if "DATABASE_URL" not in os.environ:
+    try:
+        os.environ["DATABASE_URL"] = st.secrets["DATABASE_URL"]
+    except (FileNotFoundError, KeyError):
+        pass  # pas de secret : base SQLite locale
+
 ui.initialiser_base()
 
 a_propos = st.Page("vues/a_propos.py", title="ODD 3 & à propos", icon=":material/public:")

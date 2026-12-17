@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-import sqlite3
+import time
 
 import bcrypt
 
@@ -10,6 +10,8 @@ from . import db
 
 RE_NOM = re.compile(r"^[A-Za-z0-9_.-]{3,30}$")
 MDP_MIN = 8
+ECHECS_MAX = 5
+BLOCAGE_S = 300
 
 
 class ErreurAuth(ValueError):
@@ -46,7 +48,7 @@ def inscrire(username: str, mdp: str, confirmation: str) -> int:
     valider_mdp(mdp)
     try:
         return db.creer_utilisateur(username, hacher(mdp))
-    except sqlite3.IntegrityError:
+    except db.IdentifiantPris:
         raise ErreurAuth("Cet identifiant est déjà pris.") from None
 
 
@@ -55,12 +57,18 @@ _HASH_FACTICE = hacher("nutrima-hash-factice-0")
 
 
 def connecter(username: str, mdp: str) -> int:
-    u = db.utilisateur_par_nom(username.strip())
-    if u is None:
-        verifier(mdp, _HASH_FACTICE)
+    username = username.strip()[:30]
+    # Compté dans la base : ouvrir un autre onglet ne contourne pas le blocage
+    echecs, dernier = db.lire_tentatives(username)
+    reste = dernier + BLOCAGE_S - time.time()
+    if echecs >= ECHECS_MAX and reste > 0:
+        raise ErreurAuth(f"Trop de tentatives. Réessaie dans {int(reste // 60) + 1} min.")
+    u = db.utilisateur_par_nom(username)
+    if not verifier(mdp, u["pw_hash"] if u else _HASH_FACTICE) or u is None:
+        db.noter_echec(username, time.time(), BLOCAGE_S)
         raise ErreurAuth("Identifiant ou mot de passe incorrect.")
-    if not verifier(mdp, u["pw_hash"]):
-        raise ErreurAuth("Identifiant ou mot de passe incorrect.")
+    if echecs:
+        db.effacer_tentatives(username)
     return int(u["id"])
 
 
