@@ -36,6 +36,6 @@ st.markdown(
     "- Estimations fondées sur des valeurs moyennes, **sans valeur de diagnostic médical**.  \n"
     "- Les sucres libres ne figurent pas dans Ciqual : Nutrima les estime (sucres des boissons, "
     "saccharose des produits transformés).  \n"
-    "- Les données sont stockées sur le serveur qui héberge Nutrima. Chaque compte peut exporter "
+    "- Les données sont stockées dans la base de Nutrima, que ses administrateurs peuvent consulter (sauf les mots de passe). Chaque compte peut exporter "
     "ou supprimer ses données à tout moment depuis « Mon profil »."
 )

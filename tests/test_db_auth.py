@@ -87,3 +87,20 @@ def test_repas_copie_recents_et_suppression_compte(base_temp):
     db.supprimer_utilisateur(uid)
     assert db.aliments(uid).empty  # suppression en cascade
     assert db.assis(uid) == {}
+
+
+def test_blocage_apres_echecs(base_temp, monkeypatch):
+    uid = auth.inscrire("hugo", "motdepasse1", "motdepasse1")
+    for _ in range(auth.ECHECS_MAX):
+        with pytest.raises(auth.ErreurAuth, match="incorrect"):
+            auth.connecter("hugo", "mauvais123")
+    with pytest.raises(auth.ErreurAuth, match="Trop de tentatives"):
+        auth.connecter("HUGO", "motdepasse1")  # même le bon mot de passe attend
+    plus_tard = auth.time.time() + auth.BLOCAGE_S + 1
+    monkeypatch.setattr(auth.time, "time", lambda: plus_tard)
+    assert auth.connecter("hugo", "motdepasse1") == uid
+    assert base_temp.lire_tentatives("hugo") == (0, 0.0)
+
+
+def test_historique_poids_vide(base_temp):
+    assert base_temp.historique_poids(1).empty

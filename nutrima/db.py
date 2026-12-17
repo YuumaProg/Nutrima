@@ -1,15 +1,19 @@
-"""Stockage SQLite. Chaque requête filtre par user_id : un compte ne voit que ses données.
+"""Stockage SQLite (sur un PC) ou PostgreSQL (en ligne). Chaque requête filtre par user_id : un compte ne voit que ses données.
 
-Le chemin de la base se règle avec la variable d'environnement NUTRIMA_DB
+Si la variable DATABASE_URL est définie, les données vont dans cette base PostgreSQL.
+Sinon, SQLite est utilisé : le chemin se règle avec la variable d'environnement NUTRIMA_DB
 (par défaut : data/nutrima.db à la racine du projet).
 """
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
@@ -75,6 +79,11 @@ CREATE TABLE IF NOT EXISTS assis (
     heures      REAL NOT NULL,
     PRIMARY KEY (user_id, date)
 );
+CREATE TABLE IF NOT EXISTS tentatives (
+    username    TEXT PRIMARY KEY,
+    echecs      INTEGER NOT NULL,
+    dernier     REAL NOT NULL
+);
 """
 
 
@@ -82,11 +91,55 @@ def chemin_db() -> Path:
     return Path(os.environ.get("NUTRIMA_DB", DB_DEFAUT))
 
 
+class IdentifiantPris(Exception):
+    """L'identifiant existe déjà."""
+
+
+def url_postgres() -> str | None:
+    """Adresse de la base en ligne (DATABASE_URL), ou None pour utiliser SQLite."""
+    return os.environ.get("DATABASE_URL", "").strip() or None
+
+
+@lru_cache(maxsize=1)
+def _pool(url: str):
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    return ConnectionPool(
+        url, min_size=1, max_size=5, timeout=15, max_idle=120, open=True,
+        check=ConnectionPool.check_connection,  # remplace les connexions coupées par l'hébergeur
+        # prepare_threshold=None : nécessaire avec le pooler de Supabase en mode transaction
+        kwargs={"row_factory": dict_row, "prepare_threshold": None, "sslmode": _sslmode(url)})
+
+
+def _sslmode(url: str) -> str:
+    return "prefer" if "@localhost" in url or "@127.0.0.1" in url else "require"
+
+
+class _Postgres:
+    """Même interface que sqlite3 pour les requêtes de ce module (« ? » devient « %s »)."""
+
+    def __init__(self, con):
+        self._con = con
+
+    def execute(self, sql: str, params: tuple = ()):
+        return self._con.execute(sql.replace("?", "%s"), params or None)
+
+    def executemany(self, sql: str, lignes: list[tuple]) -> None:
+        with self._con.cursor() as cur:
+            cur.executemany(sql.replace("?", "%s"), lignes)
+
+
 @contextmanager
-def connexion(chemin: Path | str | None = None):
-    p = Path(chemin) if chemin else chemin_db()
+def connexion():
+    url = url_postgres()
+    if url:
+        with _pool(url).connection() as con:  # valide la transaction, ou l'annule en cas d'erreur
+            yield _Postgres(con)
+        return
+    p = chemin_db()
     p.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(p, detect_types=0)
+    con = sqlite3.connect(p)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     try:
@@ -99,10 +152,25 @@ def connexion(chemin: Path | str | None = None):
         con.close()
 
 
-def init_db(chemin: Path | str | None = None) -> None:
-    with connexion(chemin) as con:
-        con.executescript(SCHEMA)
-        con.execute("PRAGMA journal_mode = WAL")
+def _schema_postgres() -> str:
+    sql = (SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
+           .replace("TEXT NOT NULL UNIQUE COLLATE NOCASE", "TEXT NOT NULL")
+           .replace("REAL", "DOUBLE PRECISION").replace("INTEGER", "BIGINT"))
+    sql += "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_nom ON users (lower(username));\n"
+    # Supabase expose les tables publiques par une API web : la RLS sans règle y bloque tout accès.
+    # Nutrima, propriétaire des tables, n'est pas concernée.
+    for t in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA):
+        sql += f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;\n"
+    return sql
+
+
+def init_db() -> None:
+    with connexion() as con:
+        if url_postgres():
+            con.execute(_schema_postgres())
+        else:
+            con.executescript(SCHEMA)
+            con.execute("PRAGMA journal_mode = WAL")
 
 
 def _d(x: date) -> str:
@@ -114,14 +182,41 @@ def _d(x: date) -> str:
 # ---------------------------------------------------------------------------
 def creer_utilisateur(username: str, pw_hash: str) -> int:
     with connexion() as con:
-        cur = con.execute("INSERT INTO users(username, pw_hash, created_at) VALUES (?, ?, ?)",
-                          (username, pw_hash, datetime.now().isoformat(timespec="seconds")))
-        return int(cur.lastrowid)
+        r = con.execute("INSERT INTO users(username, pw_hash, created_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT DO NOTHING RETURNING id",
+                        (username, pw_hash, datetime.now().isoformat(timespec="seconds"))).fetchone()
+    if r is None:
+        raise IdentifiantPris(username)
+    return int(r["id"])
 
 
-def utilisateur_par_nom(username: str) -> sqlite3.Row | None:
+def utilisateur_par_nom(username: str) -> Any | None:
     with connexion() as con:
-        return con.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        return con.execute("SELECT * FROM users WHERE lower(username) = lower(?)", (username,)).fetchone()
+
+
+def lire_tentatives(username: str) -> tuple[int, float]:
+    """Nombre d'échecs de connexion récents et heure du dernier (secondes)."""
+    with connexion() as con:
+        r = con.execute("SELECT echecs, dernier FROM tentatives WHERE username = ?",
+                        (username.lower(),)).fetchone()
+    return (int(r["echecs"]), float(r["dernier"])) if r else (0, 0.0)
+
+
+def noter_echec(username: str, maintenant: float, oubli_s: float) -> None:
+    """Ajoute un échec. Le compteur repart à 1 si le précédent est plus vieux que oubli_s."""
+    with connexion() as con:
+        con.execute("""INSERT INTO tentatives(username, echecs, dernier) VALUES (?, 1, ?)
+                       ON CONFLICT(username) DO UPDATE SET
+                         echecs = CASE WHEN tentatives.dernier < ? THEN 1 ELSE tentatives.echecs + 1 END,
+                         dernier = excluded.dernier""",
+                    (username.lower(), maintenant, maintenant - oubli_s))
+        con.execute("DELETE FROM tentatives WHERE dernier < ?", (maintenant - 86400,))
+
+
+def effacer_tentatives(username: str) -> None:
+    with connexion() as con:
+        con.execute("DELETE FROM tentatives WHERE username = ?", (username.lower(),))
 
 
 def changer_mot_de_passe(user_id: int, pw_hash: str) -> None:
@@ -167,11 +262,7 @@ def poids_au(user_id: int, jour: date) -> float | None:
 
 
 def historique_poids(user_id: int) -> pd.DataFrame:
-    with connexion() as con:
-        df = pd.read_sql_query("SELECT date, kg FROM poids WHERE user_id = ? ORDER BY date", con,
-                               params=(user_id,))
-    df["date"] = pd.to_datetime(df["date"]).dt.date
-    return df
+    return _df("SELECT date, kg FROM poids WHERE user_id = ? ORDER BY date", (user_id,), ["date", "kg"])
 
 
 def supprimer_poids(user_id: int, jour: date) -> None:
@@ -242,10 +333,10 @@ def enregistrer_assis(user_id: int, jour: date, heures: float | None) -> None:
 
 def _df(sql: str, params: tuple, cols: list[str]) -> pd.DataFrame:
     with connexion() as con:
-        df = pd.read_sql_query(sql, con, params=params)
-    if df.empty:
-        return pd.DataFrame(columns=cols)
-    df["date"] = pd.to_datetime(df["date"]).dt.date
+        rows = con.execute(sql, params).fetchall()
+    df = pd.DataFrame([dict(r) for r in rows], columns=cols)
+    if len(df):
+        df["date"] = pd.to_datetime(df["date"]).dt.date
     return df
 
 

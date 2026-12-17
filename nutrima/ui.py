@@ -1,7 +1,6 @@
 """Aides d'interface partagées par les pages Streamlit."""
 from __future__ import annotations
 
-import time
 from datetime import date, timedelta
 
 import pandas as pd
@@ -9,9 +8,6 @@ import streamlit as st
 
 from . import auth, db
 from .calculs import Profil, bilan
-
-TENTATIVES_MAX = 5
-ATTENTE_S = 30
 
 
 @st.cache_resource
@@ -47,27 +43,17 @@ def page_connexion() -> None:
     t1, t2 = st.tabs(["Se connecter", "Créer un compte"])
 
     with t1:
-        bloque = st.session_state.get("bloque_jusqua", 0) - time.time()
         with st.form("connexion"):
             nom = st.text_input("Identifiant", autocomplete="username")
             mdp = st.text_input("Mot de passe", type="password", autocomplete="current-password")
             ok = st.form_submit_button("Se connecter", type="primary", width="stretch")
         if ok:
-            if bloque > 0:
-                st.error(f"Trop de tentatives. Réessaie dans {int(bloque) + 1} s.")
-            else:
-                try:
-                    st.session_state.user_id = auth.connecter(nom, mdp)
-                    st.session_state.username = nom.strip()
-                    st.session_state.pop("echecs", None)
-                    st.rerun()
-                except auth.ErreurAuth as e:
-                    n = st.session_state.get("echecs", 0) + 1
-                    st.session_state.echecs = n
-                    if n >= TENTATIVES_MAX:
-                        st.session_state.bloque_jusqua = time.time() + ATTENTE_S
-                        st.session_state.echecs = 0
-                    st.error(str(e))
+            try:
+                st.session_state.user_id = auth.connecter(nom, mdp)
+                st.session_state.username = nom.strip()
+                st.rerun()
+            except auth.ErreurAuth as e:
+                st.error(str(e))
 
     with t2:
         with st.form("inscription"):
@@ -76,16 +62,20 @@ def page_connexion() -> None:
             mdp = st.text_input("Mot de passe", type="password", help="8 caractères minimum, lettres et chiffres",
                                 autocomplete="new-password")
             mdp2 = st.text_input("Confirme le mot de passe", type="password", autocomplete="new-password")
+            accord = st.checkbox("J'accepte que Nutrima enregistre mes données de santé (âge, poids, repas, activité) "
+                                 "pour afficher mon suivi. Avant 15 ans, un parent doit donner son accord.")
             ok = st.form_submit_button("Créer mon compte", type="primary", width="stretch")
-        if ok:
+        if ok and not accord:
+            st.error("Coche la case pour accepter l'enregistrement de tes données.")
+        elif ok:
             try:
                 st.session_state.user_id = auth.inscrire(nom, mdp, mdp2)
                 st.session_state.username = nom.strip()
                 st.rerun()
             except auth.ErreurAuth as e:
                 st.error(str(e))
-    st.caption("🔒 Les mots de passe sont hachés (bcrypt), jamais stockés en clair. Tes données restent sur le serveur de Nutrima "
-               "et ne sont partagées avec personne.")
+    st.caption("🔒 Les mots de passe sont hachés (bcrypt), jamais stockés en clair. Les autres utilisateurs ne "
+               "voient pas tes données. Tu peux les exporter ou les supprimer à tout moment dans « Mon profil ».")
 
 
 # ---------------------------------------------------------------------------
